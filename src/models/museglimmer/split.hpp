@@ -9,11 +9,30 @@
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/pack.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace basalt::models::museglimmer {
+
+// All target layers have the same matrix shapes. Streaming needs one reusable device buffer
+// per concurrent forward pass. Keep every layer resident when the unmodified start fits.
+inline int ram_layers(int layers, uint64_t layer_alloc, uint64_t staging, uint64_t need, uint64_t free) {
+    if (need <= free || !layer_alloc) return 0;
+    const uint64_t deficit = need - free + staging;
+    return (int) std::min<uint64_t>(layers, 1 + (deficit - 1) / layer_alloc);
+}
+
+struct RamPlacement {
+    uint64_t bytes = 0, embedding = 0;   ///< host bytes per streamed layer and for the mapped embedding
+    uint64_t allocated = 0, small = 0;   ///< device bytes per layer for projections and for norms and scales
+    uint64_t staging = 0, keep = 0;      ///< streaming buffers and the space reserved for the session
+
+    bool stream_next(int left, uint64_t free) const {
+        return ram_layers(left, allocated, staging, keep + left * (allocated + small), free) == left;
+    }
+};
 
 /// The most cards a split takes.
 constexpr int kSplitCards = 8;
