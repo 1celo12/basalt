@@ -254,11 +254,14 @@ class ServiceCore:
         """Control token id -> the mark the Detokenizer writes for it: the dialect's tags its reply parser reads by id."""
         if self._marks is None:
             marks = {}
+            tag_marks = self.dialect.control_marks
+            specials = getattr(self.tok, "special_tokens", None)
             for tag in self.dialect.marked_controls:
                 ids = self.tok.encode(tag, parse_special=True)
-                if len(ids) != 1 or ids == self.tok.encode(tag, parse_special=False):
+                is_special = len(ids) == 1 and isinstance(specials, dict) and specials.get(tag) == ids[0]
+                if len(ids) != 1 or (not is_special and ids == self.tok.encode(tag, parse_special=False)):
                     raise ValueError(f"the tokenizer has no control token {tag}, which this model's replies are read by")
-                marks[ids[0]] = LITERAL_TAGS[tag]
+                marks[ids[0]] = tag_marks[tag] if tag in tag_marks else LITERAL_TAGS[tag]
             self._marks = marks
         return self._marks
 

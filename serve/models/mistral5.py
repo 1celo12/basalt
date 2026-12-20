@@ -36,6 +36,20 @@ TURN_JOIN = "\n\n"                    # between the texts of consecutive message
 JSON_VALUE = {"anyOf": [{"type": "object"}, {"type": "array"}]}      # the settings' schema for a json_object format
 HOLD = (THINK, THINK_END, CALL, ARGS, EOS)
 _CALL_HOLD = (CALL, EOS)
+# Control tokens the reply parser reads by id via Detokenizer marks; ordinary text spelling the same markers stays text.
+MARKED = (THINK, THINK_END, CALL, ARGS)
+MARK = {tag: chr(0xF2700 + i) for i, tag in enumerate(MARKED)}
+TAG_OF = {mark: tag for tag, mark in MARK.items()}
+
+
+def _unmark(text: str) -> str:
+    """Restore any private-use control marks in text emitted to the client back to their readable tag text."""
+    if not text or text.isascii():
+        return text
+    for mark, tag in TAG_OF.items():
+        if mark in text:
+            text = text.replace(mark, tag)
+    return text
 
 
 def _text(content) -> list:
@@ -195,10 +209,21 @@ class Mistral5Parser:
     with [THINK] and closes it with [/THINK]; a call is [TOOL_CALLS]NAME[ARGS] then its arguments as one JSON object,
     up to the next call or the reply's end. Text that may still grow into a marker is held back."""
 
-    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True,
+                 by_id: bool = False):
         self.state = "content"
         self.buf = ""
         self.stream_tools = stream_tools
+        self.by_id = by_id
+        self.has_tools = bool(tools) if by_id else (tools is None or bool(tools))
+        if by_id:
+            self._think, self._think_end = MARK[THINK], MARK[THINK_END]
+            self._call, self._args_tag = MARK[CALL], MARK[ARGS]
+        else:
+            self._think, self._think_end = THINK, THINK_END
+            self._call, self._args_tag = CALL, ARGS
+        self._hold = (self._think, self._think_end, self._call, self._args_tag, EOS)
+        self._call_hold = (self._call, EOS)
         self.call: ToolCall | None = None
         self.name_done = False
         self._args: list[str] = []
@@ -209,6 +234,8 @@ class Mistral5Parser:
     def _emit(self, out: list, kind: str, text: str) -> None:
         if not text:
             return
+        if self.by_id:
+            text = _unmark(text)
         if kind == "content" and self.lead:
             text = text.lstrip("\n")
             if not text:
@@ -218,6 +245,8 @@ class Mistral5Parser:
 
     def _end_call(self, out: list) -> None:
         raw = "".join(self._args).strip()
+        if self.by_id:
+            raw = _unmark(raw)
         try:
             args = json.loads(raw) if raw else {}
         except ValueError:
@@ -234,6 +263,7 @@ class Mistral5Parser:
         The same characters inside a string are the arguments' own text, as when a tool is given code that quotes them.
         Keeps the string state across calls of this method for the text it has passed."""
         in_str, esc = self._in_str, self._esc
+        call_first = self._call[0]
         for i, c in enumerate(buf):
             if in_str:
                 if esc:
@@ -244,7 +274,7 @@ class Mistral5Parser:
                     in_str = False
             elif c == '"':
                 in_str = True
-            elif c == "[" and buf.startswith(CALL, i):
+            elif c == call_first and buf.startswith(self._call, i):
                 self._in_str, self._esc = False, False
                 return i
         self._in_str, self._esc = in_str, esc
@@ -255,50 +285,52 @@ class Mistral5Parser:
         if not buf:
             return False
         if self.state == "reasoning":
-            end = buf.find(THINK_END)
+            end = buf.find(self._think_end)
             if end >= 0:
                 self._emit(out, "reasoning", buf[:end])
-                self.buf, self.state = buf[end + len(THINK_END):], "content"
+                self.buf, self.state = buf[end + len(self._think_end):], "content"
                 return True
-            keep = frontend.hold_back(buf, HOLD)
+            keep = frontend.hold_back(buf, self._hold)
             self._emit(out, "reasoning", buf[:len(buf) - keep])
             self.buf = buf[len(buf) - keep:]
             return False
         if self.state == "content":
-            think, call = buf.find(THINK), buf.find(CALL)
+            think = buf.find(self._think)
+            call = buf.find(self._call) if self.has_tools else -1
             if think >= 0 and (call < 0 or think < call):
                 self._emit(out, "content", buf[:think])
-                self.buf, self.state = buf[think + len(THINK):], "reasoning"
+                self.buf, self.state = buf[think + len(self._think):], "reasoning"
                 return True
             if call >= 0:
                 self._emit(out, "content", buf[:call].rstrip("\n") if self.lead else buf[:call])
-                self.buf, self.state = buf[call + len(CALL):], "call"
+                self.buf, self.state = buf[call + len(self._call):], "call"
                 return True
-            keep = frontend.hold_back(buf, HOLD)
+            keep = frontend.hold_back(buf, self._hold)
             self._emit(out, "content", buf[:len(buf) - keep])
             self.buf = buf[len(buf) - keep:]
             return False
         # a call: its name up to [ARGS], then the arguments up to the next call
         if not self.name_done:
-            at = buf.find(ARGS)
+            at = buf.find(self._args_tag)
             if at < 0:
                 return False
-            self.call = ToolCall(buf[:at].strip(), {})
+            name = _unmark(buf[:at]).strip() if self.by_id else buf[:at].strip()
+            self.call = ToolCall(name, {})
             self.name_done = True
-            self.buf = buf[at + len(ARGS):]
+            self.buf = buf[at + len(self._args_tag):]
             if self.stream_tools:
                 out.append(Event("tool_start", call=self.call))
             return True
         nxt = self._next_call(buf)
-        piece = buf[:nxt] if nxt >= 0 else buf[:len(buf) - frontend.hold_back(buf, _CALL_HOLD)]
+        piece = buf[:nxt] if nxt >= 0 else buf[:len(buf) - frontend.hold_back(buf, self._call_hold)]
         if piece:
             self._args.append(piece)
             if self.stream_tools:
-                out.append(Event("tool_args", piece, call=self.call))
+                out.append(Event("tool_args", _unmark(piece) if self.by_id else piece, call=self.call))
         self.buf = buf[len(piece):]
         if nxt >= 0:
             self._end_call(out)
-            self.buf = self.buf[len(CALL):]
+            self.buf = self.buf[len(self._call):]
             return True
         return False
 
@@ -340,6 +372,8 @@ class Mistral5(Dialect):
     in_engine_vision = True
     vision_layers_key = "mistral5.vision.block_count"
     none_effort = True                # thinking off renders as the lowest level, and the model still opens its block
+    marked_controls = MARKED
+    control_marks = MARK
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}
 
@@ -360,7 +394,7 @@ class Mistral5(Dialect):
         return Mistral5Template()
 
     def parser(self, thinking, tools, stream_tools=True):
-        return Mistral5Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
+        return Mistral5Parser(thinking=thinking, tools=tools, stream_tools=stream_tools, by_id=True)
 
     def literal_tags(self, controls):
         return frontend.literal_tags(controls)

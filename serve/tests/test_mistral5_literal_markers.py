@@ -95,5 +95,46 @@ class QuotedMarkersServed(Base):
         self.assertEqual([(name, json.loads(arguments)) for name, arguments in calls], [("get_weather", {"city": QUOTING})])
 
 
+class LiteralControlTokensServed(Base):
+    """Ordinary text spelling Mistral 5 control tokens stays text in reasoning and content; real call tokens stay text
+    when no tools are offered."""
+
+    def test_literal_markers_inside_reasoning_and_content_stay_text(self):
+        self.serve("x")
+        tok = self.tok
+        quoted_r = 'Check [/THINK] and [TOOL_CALLS]fake_fn[ARGS]{"a": 1} carefully.'
+        quoted_c = 'Literal [THINK]x[/THINK] and [TOOL_CALLS]fake_fn[ARGS]{"a": 1}.'
+        ids = (
+            tok.encode("[THINK]", parse_special=True)
+            + tok.encode(quoted_r, parse_special=False)
+            + tok.encode("[/THINK]", parse_special=True)
+            + tok.encode(quoted_c, parse_special=False)
+            + tok.encode("</s>", parse_special=True)
+        )
+        self.engine.scripts = [ids]
+        self.engine.script = ids
+
+        choice = self.post({"messages": ASK, "tools": TOOLS})["choices"][0]
+        self.assertEqual(choice["finish_reason"], "stop")
+        self.assertFalse(choice["message"].get("tool_calls"))
+        self.assertEqual(choice["message"]["reasoning_content"], quoted_r)
+        self.assertEqual(choice["message"]["content"], quoted_c)
+
+        reasoning, content, got_calls, finish = self.streamed({"messages": ASK, "tools": TOOLS})
+        self.assertEqual((reasoning, content, got_calls, finish), (quoted_r, quoted_c, [], "stop"))
+
+    def test_native_call_tokens_stay_text_when_no_tools_offered(self):
+        self.serve('[THINK]ok[/THINK][TOOL_CALLS]fake_fn[ARGS]{"a": 1}')
+        choice = self.post({"messages": ASK})["choices"][0]
+        self.assertEqual(choice["finish_reason"], "stop")
+        self.assertFalse(choice["message"].get("tool_calls"))
+        self.assertEqual(choice["message"]["reasoning_content"], "ok")
+        self.assertEqual(choice["message"]["content"], '[TOOL_CALLS]fake_fn[ARGS]{"a": 1}')
+
+        reasoning, content, got_calls, finish = self.streamed({"messages": ASK})
+        self.assertEqual((reasoning, content, got_calls, finish),
+                         ("ok", '[TOOL_CALLS]fake_fn[ARGS]{"a": 1}', [], "stop"))
+
+
 if __name__ == "__main__":
     unittest.main()
